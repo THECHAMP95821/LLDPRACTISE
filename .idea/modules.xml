@@ -3,6 +3,8 @@
   <component name="ProjectModuleManager">
     <modules>
       <module fileurl="file://$PROJECT_DIR$/LLDPRACTISE.iml" filepath="$PROJECT_DIR$/LLDPRACTISE.iml" />
+      <module fileurl="file://$PROJECT_DIR$/concurrency/concurrency.iml" filepath="$PROJECT_DIR$/concurrency/concurrency.iml" />
+      <module fileurl="file://$PROJECT_DIR$/problem-01-parking-lot/problem-01-parking-lot.iml" filepath="$PROJECT_DIR$/problem-01-parking-lot/problem-01-parking-lot.iml" />
     </modules>
   </component>
 </project>
