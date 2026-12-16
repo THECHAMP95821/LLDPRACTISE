@@ -1,210 +1,224 @@
 import enums.SpotType;
 import enums.VehicleType;
 import exceptions.*;
-import models.*;
-import repositories.*;
+import models.FloorLayout;
+import models.ParkingSpot;
+import models.Receipt;
+import models.Ticket;
+import repositories.InMemorySpotRepository;
+import repositories.InMemoryTicketRepository;
 import services.ParkingLotService;
-import strategies.*;
-import java.time.Duration;
+import strategies.DefaultSpotCompatibilityPolicy;
+import strategies.HourlyCeilingPricingStrategy;
+import strategies.NearestFirstAllocationStrategy;
+
 import java.time.Instant;
-import java.util.*;
-import java.util.concurrent.*;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class Main {
-    private static final Instant T0 = Instant.parse("2026-01-01T10:00:00Z");
-    private static int passed = 0;
+    private static int failures = 0;
+
+    private static void check(String name, boolean ok) {
+        System.out.println((ok ? "PASS  " : "FAIL  ") + name);
+        if (!ok) failures++;
+    }
+
+    private static <T extends RuntimeException> void expect(String name, Class<T> type, Runnable r) {
+        try {
+            r.run();
+            check(name + " (no exception thrown)", false);
+        } catch (RuntimeException e) {
+            check(name + " -> " + e.getClass().getSimpleName(), type.isInstance(e));
+        }
+    }
+
+    private static ParkingLotService lot(List<FloorLayout> layouts) {
+        Map<VehicleType, Long> rates = new EnumMap<>(VehicleType.class);
+        rates.put(VehicleType.BIKE, 20L);
+        rates.put(VehicleType.CAR, 50L);
+        rates.put(VehicleType.TRUCK, 100L);
+        return new ParkingLotService(new InMemorySpotRepository(layouts), new InMemoryTicketRepository(),
+                new NearestFirstAllocationStrategy(), new DefaultSpotCompatibilityPolicy(),
+                new HourlyCeilingPricingStrategy(rates));
+    }
 
     public static void main(String[] args) throws Exception {
-        happyPaths();
+        standardFlow();
         negativeCases();
-        pricingEdgeCases();
-        systemClockOverloads();
-        stressSameMediumSpots();
-        stressDuplicatePlate();
-        stressDuplicateExit();
-        stressChurn();
-        System.out.println("\nALL " + passed + " CHECKS PASSED");
+        outOfService();
+        concurrencyStress();
+        System.out.println(failures == 0 ? "\nALL TESTS PASSED" : "\n" + failures + " TEST(S) FAILED");
+        if (failures != 0) System.exit(1);
     }
 
-    // 2 floors: F1 = 1C/2M/1L, F2 = 2C/1M/1L  -> totals C3 M3 L2
-    private static ParkingLotService lot() {
-        SpotRepository repo = new InMemorySpotRepository(List.of(new FloorLayout(1, 2, 1), new FloorLayout(2, 1, 1)));
-        return new ParkingLotService(repo, new InMemoryTicketRepository(), new NearestFirstAllocationStrategy(),
-                HourlyCeilingPricingStrategy.withDefaultRates());
-    }
+    private static void standardFlow() {
+        System.out.println("== Standard flow ==");
+        ParkingLotService svc = lot(List.of(new FloorLayout(0, 1, 1, 1), new FloorLayout(1, 1, 2, 1)));
+        Instant t0 = Instant.parse("2026-01-01T10:00:00Z");
 
-    private static void happyPaths() {
-        System.out.println("== happy paths ==");
-        ParkingLotService p = lot();
-        Ticket a = p.enter("KA-01", VehicleType.CAR, T0);
-        Ticket b = p.enter("KA-02", VehicleType.CAR, T0);
-        Ticket c = p.enter("KA-03", VehicleType.CAR, T0);
-        check(a.spot().floor() == 1 && a.spot().number() == 2, "nearest-first: first car -> F1 spot 2 (after 1 compact)");
-        check(b.spot().floor() == 1 && b.spot().number() == 3, "tie broken by lowest number");
-        check(c.spot().floor() == 2, "overflows to floor 2");
-        check(p.availableSpotsFor(VehicleType.CAR) == 0, "medium spots exhausted");
-        check(p.availableSpots(SpotType.COMPACT) == 3, "compact untouched");
-        Receipt r = p.exit(a.id(), T0.plus(Duration.ofMinutes(61)));
-        check(r.totalFeePaise() == 100_00 && r.billedDuration().equals(Duration.ofHours(2)), "61 min car -> 2h -> Rs100");
-        check(r.entryTime().equals(T0) && r.vehicle().licensePlate().equals("KA-01"), "receipt carries entry/vehicle");
-        check(p.availableSpotsFor(VehicleType.CAR) == 1, "spot released");
-        Ticket d = p.enter("KA-04", VehicleType.CAR, T0);
-        check(d.spot().equals(a.spot()), "released nearest spot is reused first");
-        p.exit(d.id(), T0.plusSeconds(5));
-        check(p.enter("ka-01 ", VehicleType.CAR, T0.plusSeconds(6)) != null, "vehicle can re-enter after exit (plate normalised)");
+        Ticket bike = svc.park("bike-1", VehicleType.BIKE, t0);
+        Ticket car1 = svc.park("CAR-1", VehicleType.CAR, t0);
+        Ticket car2 = svc.park("CAR-2", VehicleType.CAR, t0);
+        Ticket truck = svc.park("TRK-1", VehicleType.TRUCK, t0);
+        check("bike on floor 0", bike.spot().floor() == 0 && bike.spot().type() == SpotType.SMALL);
+        check("first car on floor 0", car1.spot().floor() == 0);
+        check("second car spills to floor 1, lowest number", car2.spot().floor() == 1 && car2.spot().number() == 2);
+        check("truck on floor 0", truck.spot().floor() == 0);
+        check("medium count floor 0 is 0", svc.availableSpots(0, SpotType.MEDIUM) == 0);
+        check("medium count floor 1 is 1", svc.availableSpots(1, SpotType.MEDIUM) == 1);
+
+        Receipt r1 = svc.exit(bike.id(), t0.plusSeconds(60));
+        check("1 minute bike -> min 1 hour = 20", r1.feeMinor() == 20);
+        Receipt r2 = svc.exit(car1.id(), t0.plusSeconds(3600));
+        check("exactly 1h car = 50", r2.feeMinor() == 50);
+        Receipt r3 = svc.exit(car2.id(), t0.plusSeconds(3601));
+        check("1h0m1s car rounds up to 2h = 100", r3.feeMinor() == 100);
+        Receipt r4 = svc.exit(truck.id(), t0.plusSeconds(2 * 3600 + 30 * 60));
+        check("2.5h truck = 3h = 300", r4.feeMinor() == 300);
+        check("receipt carries duration and vehicle", r4.duration().toMinutes() == 150
+                && r4.vehicle().licensePlate().equals("TRK-1"));
+
+        check("freed medium spot on floor 0 available", svc.availableSpots(0, SpotType.MEDIUM) == 1);
+        Ticket reuse = svc.park("CAR-3", VehicleType.CAR, t0);
+        check("freed lowest spot is reused", reuse.spot().floor() == 0);
+        Ticket again = svc.park("CAR-1", VehicleType.CAR, t0);
+        check("vehicle can re-park after exit", again.isActive());
     }
 
     private static void negativeCases() {
-        System.out.println("== negative cases ==");
-        ParkingLotService p = lot();
-        Ticket t = p.enter("X1", VehicleType.TRUCK, T0);
-        p.enter("X2", VehicleType.TRUCK, T0);
-        throwsEx(NoSpotAvailableException.class, () -> p.enter("X3", VehicleType.TRUCK, T0), "no large spot left");
-        check(p.availableSpotsFor(VehicleType.TRUCK) == 0, "failed entry did not leak a spot");
-        // failed entry must release the plate claim too
-        p.exit(t.id(), T0.plusSeconds(10));
-        check(p.enter("X3", VehicleType.TRUCK, T0) != null, "plate X3 not stuck after failed entry");
-        throwsEx(DuplicateVehicleException.class, () -> p.enter("x2", VehicleType.BIKE, T0), "duplicate active plate (case-insens.)");
-        check(p.availableSpots(SpotType.COMPACT) == 3, "duplicate rejection did not consume a spot");
-        throwsEx(TicketNotFoundException.class, () -> p.exit("nope", T0), "unknown ticket");
-        throwsEx(TicketNotFoundException.class, () -> p.exit(null, T0), "null ticket id");
-        throwsEx(TicketAlreadyClosedException.class, () -> p.exit(t.id(), T0.plusSeconds(99)), "already closed");
+        System.out.println("== Negative cases ==");
+        ParkingLotService svc = lot(List.of(new FloorLayout(0, 1, 1, 0)));
+        Instant t0 = Instant.parse("2026-01-01T10:00:00Z");
+        Ticket car = svc.park("A1", VehicleType.CAR, t0);
 
-        Ticket b = p.enter("B1", VehicleType.BIKE, T0);
-        int before = p.availableSpots(SpotType.COMPACT);
-        throwsEx(InvalidExitTimeException.class, () -> p.exit(b.id(), T0.minusSeconds(1)), "exit before entry");
-        check(b.isActive() && p.availableSpots(SpotType.COMPACT) == before, "rejected exit left ticket+spot untouched");
-        check(p.exit(b.id(), T0).totalFeePaise() == 20_00, "ticket still exit-able afterwards");
-        throwsEx(IllegalArgumentException.class, () -> p.enter("  ", VehicleType.CAR, T0), "blank plate");
-        throwsEx(NullPointerException.class, () -> p.enter("Z", null, T0), "null vehicle type");
-        throwsEx(IllegalArgumentException.class, () -> new FloorLayout(0, 0, 0), "empty floor rejected");
-        throwsEx(IllegalArgumentException.class, () -> new InMemorySpotRepository(List.of()), "no floors rejected");
+        expect("lot full for CAR", NoSpotAvailableException.class, () -> svc.park("A2", VehicleType.CAR, t0));
+        expect("no LARGE spots at all", NoSpotAvailableException.class, () -> svc.park("A3", VehicleType.TRUCK, t0));
+        expect("duplicate active vehicle", DuplicateVehicleException.class, () -> svc.park("a1", VehicleType.CAR, t0));
+        expect("unknown ticket", TicketNotFoundException.class, () -> svc.exit(9999, t0));
+        expect("exit before entry", InvalidExitTimeException.class, () -> svc.exit(car.id(), t0.minusSeconds(1)));
+        check("ticket still active after rejected exit", car.isActive());
+        svc.exit(car.id(), t0.plusSeconds(10));
+        expect("already-closed ticket", TicketAlreadyClosedException.class, () -> svc.exit(car.id(), t0.plusSeconds(20)));
+        check("failed park for A2 left no phantom plate", svc.park("A2", VehicleType.CAR, t0).isActive());
+        expect("blank plate", IllegalArgumentException.class, () -> svc.park(" ", VehicleType.CAR, t0));
     }
 
-    private static void pricingEdgeCases() {
-        System.out.println("== pricing ==");
-        PricingStrategy s = HourlyCeilingPricingStrategy.withDefaultRates();
-        check(s.quote(VehicleType.BIKE, T0, T0).amountPaise() == 20_00, "0 sec -> min 1h");
-        check(s.quote(VehicleType.BIKE, T0, T0.plusSeconds(3600)).amountPaise() == 20_00, "exactly 1h -> 1h");
-        check(s.quote(VehicleType.BIKE, T0, T0.plusSeconds(3601)).amountPaise() == 40_00, "1h01s -> 2h");
-        check(s.quote(VehicleType.TRUCK, T0, T0.plus(Duration.ofHours(5))).amountPaise() == 500_00, "truck 5h");
-        check(s.quote(VehicleType.CAR, T0, T0.plusNanos(1)).amountPaise() == 50_00, "sub-second -> 1h");
-        check(s.quote(VehicleType.CAR, T0, T0.plusSeconds(7200).plusNanos(1)).amountPaise() == 150_00, "2h + 1ns -> 3h");
+    private static void outOfService() {
+        System.out.println("== Out of service ==");
+        ParkingLotService svc = lot(List.of(new FloorLayout(0, 0, 2, 0)));
+        Instant t0 = Instant.parse("2026-01-01T10:00:00Z");
+        svc.markOutOfService(0, 1);
+        check("OOS spot excluded from count", svc.availableSpots(0, SpotType.MEDIUM) == 1);
+        Ticket t = svc.park("X1", VehicleType.CAR, t0);
+        check("OOS spot skipped in allocation", t.spot().number() == 2);
+        svc.markOutOfService(0, 2); // occupied -> pending
+        svc.exit(t.id(), t0.plusSeconds(1));
+        check("occupied spot flagged OOS is not freed on exit", svc.availableSpots(0, SpotType.MEDIUM) == 0);
+        svc.restoreService(0, 1);
+        svc.restoreService(0, 2);
+        check("restored spots available", svc.availableSpots(0, SpotType.MEDIUM) == 2);
+        expect("unknown spot", SpotNotFoundException.class, () -> svc.markOutOfService(5, 5));
     }
 
-    private static void systemClockOverloads() {
-        System.out.println("== system-time overloads ==");
-        ParkingLotService p = lot();
-        Instant before = Instant.now();
-        Ticket t = p.enter("C1", VehicleType.CAR);
-        Receipt r = p.exit(t.id());
-        Instant after = Instant.now();
-        check(!t.entryTime().isBefore(before) && !t.entryTime().isAfter(after), "entry stamped with current time");
-        check(!r.exitTime().isBefore(t.entryTime()) && r.totalFeePaise() == 50_00, "exit uses current time, ~0s stay -> 1h");
-        check("Rs 50.00".equals(r.formattedFee()), "fee formatting");
-    }
+    private static void concurrencyStress() throws Exception {
+        System.out.println("== Concurrency stress ==");
+        ParkingLotService svc = lot(List.of(new FloorLayout(0, 0, 4, 0), new FloorLayout(1, 0, 6, 0)));
+        Instant t0 = Instant.parse("2026-01-01T10:00:00Z");
+        final int parkThreads = 60;
+        ExecutorService pool = Executors.newFixedThreadPool(parkThreads);
 
-    // ---------- concurrency ----------
-    private static ParkingLotService bigLot(int medium) {
-        return new ParkingLotService(new InMemorySpotRepository(List.of(new FloorLayout(5, medium / 2, 5), new FloorLayout(5, medium - medium / 2, 5))),
-                new InMemoryTicketRepository(), new NearestFirstAllocationStrategy(),
-                HourlyCeilingPricingStrategy.withDefaultRates());
-    }
-
-    private static void stressSameMediumSpots() throws Exception {
-        System.out.println("== stress: 300 cars race for 50 spots ==");
-        ParkingLotService p = bigLot(50);
-        int threads = 300;
-        Set<ParkingSpot> assigned = ConcurrentHashMap.newKeySet();
-        AtomicInteger ok = new AtomicInteger(), full = new AtomicInteger(), other = new AtomicInteger();
-        runConcurrently(threads, i -> {
-            try {
-                Ticket t = p.enter("CAR-" + i, VehicleType.CAR, T0);
-                if (!assigned.add(t.spot())) other.incrementAndGet(); // double assignment
-                ok.incrementAndGet();
-            } catch (NoSpotAvailableException e) { full.incrementAndGet(); }
-            catch (Throwable e) { other.incrementAndGet(); }
-        });
-        check(ok.get() == 50 && full.get() == 250 && other.get() == 0, "exactly 50 admitted, 250 rejected, 0 anomalies");
-        check(assigned.size() == 50 && p.availableSpotsFor(VehicleType.CAR) == 0, "50 distinct spots, none free");
-    }
-
-    private static void stressDuplicatePlate() throws Exception {
-        System.out.println("== stress: same plate from 100 gates ==");
-        ParkingLotService p = bigLot(50);
-        AtomicInteger ok = new AtomicInteger(), dup = new AtomicInteger(), other = new AtomicInteger();
-        runConcurrently(100, i -> {
-            try { p.enter("SAME", VehicleType.CAR, T0); ok.incrementAndGet(); }
-            catch (DuplicateVehicleException e) { dup.incrementAndGet(); }
-            catch (Throwable e) { other.incrementAndGet(); }
-        });
-        check(ok.get() == 1 && dup.get() == 99 && other.get() == 0, "exactly one admission");
-        check(p.availableSpotsFor(VehicleType.CAR) == 49, "exactly one spot consumed");
-    }
-
-    private static void stressDuplicateExit() throws Exception {
-        System.out.println("== stress: 100 concurrent exits of one ticket ==");
-        ParkingLotService p = bigLot(50);
-        Ticket t = p.enter("ONE", VehicleType.CAR, T0);
-        AtomicInteger ok = new AtomicInteger(), closed = new AtomicInteger(), other = new AtomicInteger();
-        runConcurrently(100, i -> {
-            try { p.exit(t.id(), T0.plusSeconds(60)); ok.incrementAndGet(); }
-            catch (TicketAlreadyClosedException e) { closed.incrementAndGet(); }
-            catch (Throwable e) { other.incrementAndGet(); }
-        });
-        check(ok.get() == 1 && closed.get() == 99 && other.get() == 0, "exactly one receipt");
-        check(p.availableSpotsFor(VehicleType.CAR) == 50, "spot released exactly once (no double release)");
-    }
-
-    private static void stressChurn() throws Exception {
-        System.out.println("== stress: mixed churn, 64 threads x 200 enter/exit ==");
-        ParkingLotService p = bigLot(20);
-        int threads = 64, iters = 200;
-        VehicleType[] types = VehicleType.values();
-        AtomicInteger errors = new AtomicInteger();
-        runConcurrently(threads, i -> {
-            VehicleType vt = types[i % types.length];
-            for (int k = 0; k < iters; k++) {
+        // Phase 1: 60 distinct cars race for 10 medium spots
+        CyclicBarrier gate = new CyclicBarrier(parkThreads);
+        List<Callable<Object>> parks = new ArrayList<>();
+        for (int i = 0; i < parkThreads; i++) {
+            final String plate = "STRESS-" + i;
+            parks.add(() -> {
+                gate.await();
                 try {
-                    Ticket t = p.enter("V" + i, vt, T0);
-                    p.exit(t.id(), T0.plusSeconds(1));
-                } catch (NoSpotAvailableException ignored) {
-                } catch (Throwable e) { errors.incrementAndGet(); e.printStackTrace(); }
+                    return svc.park(plate, VehicleType.CAR, t0);
+                } catch (NoSpotAvailableException e) {
+                    return e;
+                }
+            });
+        }
+        List<Ticket> tickets = new ArrayList<>();
+        int rejected = 0;
+        for (Future<Object> f : pool.invokeAll(parks)) {
+            Object o = f.get();
+            if (o instanceof Ticket t) tickets.add(t); else rejected++;
+        }
+        Set<ParkingSpot> spots = new HashSet<>();
+        tickets.forEach(t -> spots.add(t.spot()));
+        check("exactly 10 parks succeed", tickets.size() == 10);
+        check("50 rejected cleanly", rejected == 50);
+        check("no spot double-assigned", spots.size() == 10);
+        check("available medium drops to 0",
+                svc.availableSpots(0, SpotType.MEDIUM) + svc.availableSpots(1, SpotType.MEDIUM) == 0);
+
+        // Phase 2: each ticket exited 5x concurrently
+        final int dupes = 5;
+        CyclicBarrier exitGate = new CyclicBarrier(tickets.size() * dupes);
+        ExecutorService exitPool = Executors.newFixedThreadPool(tickets.size() * dupes);
+        List<Callable<Object>> exits = new ArrayList<>();
+        for (Ticket t : tickets) {
+            for (int d = 0; d < dupes; d++) {
+                exits.add(() -> {
+                    exitGate.await();
+                    try {
+                        return svc.exit(t.id(), t0.plusSeconds(5400));
+                    } catch (TicketAlreadyClosedException e) {
+                        return e;
+                    }
+                });
             }
-        });
-        check(errors.get() == 0, "no unexpected exceptions");
-        check(p.availableSpots(SpotType.COMPACT) == 10 && p.availableSpots(SpotType.MEDIUM) == 20
-                && p.availableSpots(SpotType.LARGE) == 10, "all spots back in the pool");
-        check(p.enter("V0", VehicleType.BIKE, T0) != null, "plate index clean after churn");
-    }
-
-    /** Runs task(i) on n plain threads, then joins them all. A join timeout flags a possible deadlock. */
-    private static void runConcurrently(int n, java.util.function.IntConsumer task) throws Exception {
-        Thread[] threads = new Thread[n];
-        for (int i = 0; i < n; i++) {
-            final int id = i;
-            threads[i] = new Thread(() -> task.accept(id));
         }
-        for (Thread t : threads) t.start();
-        for (Thread t : threads) {
-            t.join(60_000);
-            if (t.isAlive()) throw new AssertionError("stress test timed out (possible deadlock)");
+        int receipts = 0, closed = 0;
+        long totalFee = 0;
+        for (Future<Object> f : exitPool.invokeAll(exits)) {
+            Object o = f.get();
+            if (o instanceof Receipt r) { receipts++; totalFee += r.feeMinor(); } else closed++;
         }
-    }
+        check("exactly 10 receipts", receipts == 10);
+        check("40 duplicate exits rejected", closed == 40);
+        check("fees charged exactly once (10 x 2h x 50)", totalFee == 1000);
+        check("all 10 medium spots available again",
+                svc.availableSpots(0, SpotType.MEDIUM) == 4 && svc.availableSpots(1, SpotType.MEDIUM) == 6);
 
-    // ---------- tiny assertion helpers ----------
-    private static void check(boolean cond, String name) {
-        if (!cond) throw new AssertionError("FAILED: " + name);
-        passed++;
-        System.out.println("  ok  " + name);
-    }
-
-    private static void throwsEx(Class<? extends Throwable> type, Runnable r, String name) {
-        try { r.run(); } catch (Throwable t) {
-            if (type.isInstance(t)) { passed++; System.out.println("  ok  " + name + " -> " + type.getSimpleName()); return; }
-            throw new AssertionError("FAILED: " + name + " threw " + t, t);
+        // Phase 3: same plate parked by 40 threads -> exactly one ticket
+        AtomicInteger ok = new AtomicInteger();
+        CyclicBarrier dupGate = new CyclicBarrier(40);
+        ExecutorService dupPool = Executors.newFixedThreadPool(40);
+        List<Callable<Object>> dup = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            dup.add(() -> {
+                dupGate.await();
+                try {
+                    svc.park("SAME-PLATE", VehicleType.CAR, t0);
+                    ok.incrementAndGet();
+                } catch (DuplicateVehicleException ignored) {
+                    // expected for the 39 losers
+                }
+                return null;
+            });
         }
-        throw new AssertionError("FAILED: " + name + " did not throw");
+        for (Future<Object> f : dupPool.invokeAll(dup)) f.get();
+        check("same vehicle gets exactly one active ticket", ok.get() == 1);
+        check("exactly one spot consumed",
+                svc.availableSpots(0, SpotType.MEDIUM) + svc.availableSpots(1, SpotType.MEDIUM) == 9);
+
+        pool.shutdown();
+        exitPool.shutdown();
+        dupPool.shutdown();
     }
 }

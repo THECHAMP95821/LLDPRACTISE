@@ -1,9 +1,19 @@
 package models;
 
-/** Number of spots of each type on one floor. */
-public record FloorLayout(int compact, int medium, int large) {
+import enums.SpotType;
+
+public record FloorLayout(int floor, int small, int medium, int large) {
     public FloorLayout {
-        if (compact < 0 || medium < 0 || large < 0) throw new IllegalArgumentException("spot counts must be >= 0");
-        if (compact + medium + large < 1) throw new IllegalArgumentException("a floor needs at least one spot");
+        if (floor < 0 || small < 0 || medium < 0 || large < 0) {
+            throw new IllegalArgumentException("Floor and spot counts must be non-negative");
+        }
+    }
+
+    public int countOf(SpotType type) {
+        return switch (type) {
+            case SMALL -> small;
+            case MEDIUM -> medium;
+            case LARGE -> large;
+        };
     }
 }

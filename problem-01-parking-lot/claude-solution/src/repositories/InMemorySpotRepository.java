@@ -1,83 +1,154 @@
 package repositories;
 
 import enums.SpotType;
+import exceptions.SpotNotFoundException;
 import models.FloorLayout;
 import models.ParkingSpot;
 import strategies.SpotAllocationStrategy;
-import java.util.Collections;
+
 import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.NavigableSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Lock striping by SpotType: bikes, cars and trucks never contend with each other, and because an
- * operation only ever touches ONE type, no operation holds two locks - deadlock is impossible by
- * construction. Select+remove happens inside one critical section, so double assignment cannot occur.
+ * Lock striping by SpotType: bikes, cars and trucks never contend with each other.
+ * Every spot lives in exactly one pool, and a pool's state is only touched under its lock,
+ * so there is no cross-lock ordering and no deadlock possibility.
  */
 public class InMemorySpotRepository implements SpotRepository {
 
     private static final class Pool {
         final ReentrantLock lock = new ReentrantLock();
-        final TreeSet<ParkingSpot> free = new TreeSet<>();
-        final NavigableSet<ParkingSpot> freeView = Collections.unmodifiableNavigableSet(free);
-        int total;
+        final TreeSet<ParkingSpot> available = new TreeSet<>();
+        final Set<ParkingSpot> occupied = new HashSet<>();
+        final Set<ParkingSpot> outOfService = new HashSet<>();
+        /** Occupied spots flagged out-of-service: diverted on release instead of freed. */
+        final Set<ParkingSpot> pendingOutOfService = new HashSet<>();
     }
 
-    private final Map<SpotType, Pool> pools = new EnumMap<>(SpotType.class); // built once, read-only afterwards
+    private final Map<SpotType, Pool> pools = new EnumMap<>(SpotType.class);
+    private final Map<String, ParkingSpot> catalog = new HashMap<>(); // immutable after construction
 
-    public InMemorySpotRepository(List<FloorLayout> floors) {
-        if (floors == null || floors.isEmpty()) throw new IllegalArgumentException("at least one floor required");
-        for (SpotType t : SpotType.values()) pools.put(t, new Pool());
-        int floorNo = 1;
-        for (FloorLayout f : floors) {
-            int n = 1;
-            n = add(floorNo, n, f.compact(), SpotType.COMPACT);
-            n = add(floorNo, n, f.medium(), SpotType.MEDIUM);
-            add(floorNo, n, f.large(), SpotType.LARGE);
-            floorNo++;
+    public InMemorySpotRepository(List<FloorLayout> layouts) {
+        for (SpotType t : SpotType.values()) {
+            pools.put(t, new Pool());
+        }
+        Set<Integer> seenFloors = new HashSet<>();
+        for (FloorLayout layout : layouts) {
+            if (!seenFloors.add(layout.floor())) {
+                throw new IllegalArgumentException("Duplicate floor " + layout.floor());
+            }
+            int number = 1; // numbered uniquely per floor across all sizes
+            for (SpotType type : SpotType.values()) {
+                for (int i = 0; i < layout.countOf(type); i++) {
+                    ParkingSpot spot = new ParkingSpot(layout.floor(), number++, type);
+                    pools.get(type).available.add(spot);
+                    catalog.put(key(spot.floor(), spot.number()), spot);
+                }
+            }
         }
     }
 
-    private int add(int floor, int start, int count, SpotType type) {
-        Pool p = pools.get(type);
-        for (int i = 0; i < count; i++) p.free.add(new ParkingSpot(floor, start + i, type));
-        p.total += count;
-        return start + count;
-    }
-
-    @Override public Optional<ParkingSpot> acquire(SpotType type, SpotAllocationStrategy strategy) {
-        Pool p = pools.get(type);
-        p.lock.lock();
+    @Override
+    public Optional<ParkingSpot> allocate(SpotType type, SpotAllocationStrategy strategy) {
+        Pool pool = pools.get(type);
+        pool.lock.lock();
         try {
-            Optional<ParkingSpot> chosen = strategy.select(p.freeView);
-            chosen.ifPresent(s -> {
-                if (!p.free.remove(s)) throw new IllegalStateException("strategy returned a non-free spot: " + s);
+            Optional<ParkingSpot> chosen = strategy.choose(pool.available);
+            chosen.ifPresent(spot -> {
+                pool.available.remove(spot);
+                pool.occupied.add(spot);
             });
             return chosen;
         } finally {
-            p.lock.unlock();
+            pool.lock.unlock();
         }
     }
 
-    @Override public void release(ParkingSpot spot) {
-        Pool p = pools.get(spot.type());
-        p.lock.lock();
+    @Override
+    public void release(ParkingSpot spot) {
+        Pool pool = pools.get(spot.type());
+        pool.lock.lock();
         try {
-            if (!p.free.add(spot)) throw new IllegalStateException("double release of " + spot);
+            if (!pool.occupied.remove(spot)) {
+                return;
+            }
+            if (pool.pendingOutOfService.remove(spot)) {
+                pool.outOfService.add(spot);
+            } else {
+                pool.available.add(spot);
+            }
         } finally {
-            p.lock.unlock();
+            pool.lock.unlock();
         }
     }
 
-    @Override public int availableCount(SpotType type) {
-        Pool p = pools.get(type);
-        p.lock.lock();
-        try { return p.free.size(); } finally { p.lock.unlock(); }
+    @Override
+    public int availableCount(int floor, SpotType type) {
+        Pool pool = pools.get(type);
+        pool.lock.lock();
+        try {
+            int count = 0;
+            for (ParkingSpot s : pool.available) {
+                if (s.floor() == floor) {
+                    count++;
+                }
+            }
+            return count;
+        } finally {
+            pool.lock.unlock();
+        }
     }
 
-    @Override public int totalCount(SpotType type) { return pools.get(type).total; } // immutable after construction
+    @Override
+    public void markOutOfService(ParkingSpot spot) {
+        requireKnown(spot);
+        Pool pool = pools.get(spot.type());
+        pool.lock.lock();
+        try {
+            if (pool.available.remove(spot)) {
+                pool.outOfService.add(spot);
+            } else if (pool.occupied.contains(spot)) {
+                pool.pendingOutOfService.add(spot);
+            }
+        } finally {
+            pool.lock.unlock();
+        }
+    }
+
+    @Override
+    public void restoreService(ParkingSpot spot) {
+        requireKnown(spot);
+        Pool pool = pools.get(spot.type());
+        pool.lock.lock();
+        try {
+            pool.pendingOutOfService.remove(spot);
+            if (pool.outOfService.remove(spot)) {
+                pool.available.add(spot);
+            }
+        } finally {
+            pool.lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<ParkingSpot> find(int floor, int number) {
+        return Optional.ofNullable(catalog.get(key(floor, number)));
+    }
+
+    private void requireKnown(ParkingSpot spot) {
+        if (!spot.equals(catalog.get(key(spot.floor(), spot.number())))) {
+            throw new SpotNotFoundException("Unknown spot " + spot);
+        }
+    }
+
+    private static String key(int floor, int number) {
+        return floor + ":" + number;
+    }
 }

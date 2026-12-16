@@ -1,14 +1,11 @@
 package strategies;
 
 import models.ParkingSpot;
-import java.util.NavigableSet;
-import java.util.Optional;
 
-/**
- * Picks one spot from the currently free spots of a single type. Called while the repository holds
- * that type's lock, so implementations must be fast, side-effect free and must not call back into it.
- * The set is a read-only view sorted nearest-first.
- */
+import java.util.Optional;
+import java.util.SortedSet;
+
+/** Pure selection over a snapshot of free spots. Invoked under the pool lock - must not block. */
 public interface SpotAllocationStrategy {
-    Optional<ParkingSpot> select(NavigableSet<ParkingSpot> freeSpots);
+    Optional<ParkingSpot> choose(SortedSet<ParkingSpot> available);
 }

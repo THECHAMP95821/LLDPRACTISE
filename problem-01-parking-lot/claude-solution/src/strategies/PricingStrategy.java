@@ -1,10 +1,10 @@
 package strategies;
 
 import enums.VehicleType;
-import models.FeeQuote;
-import java.time.Instant;
+
+import java.time.Duration;
 
 public interface PricingStrategy {
-    /** Pure function; exit is guaranteed by the caller to be >= entry. */
-    FeeQuote quote(VehicleType type, Instant entry, Instant exit);
+    /** @return fee in minor currency units. */
+    long calculateFee(VehicleType vehicleType, Duration parked);
 }

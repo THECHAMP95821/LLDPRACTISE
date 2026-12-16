@@ -2,86 +2,123 @@ package services;
 
 import enums.SpotType;
 import enums.VehicleType;
-import exceptions.*;
-import models.*;
+import exceptions.DuplicateVehicleException;
+import exceptions.InvalidExitTimeException;
+import exceptions.NoSpotAvailableException;
+import exceptions.TicketAlreadyClosedException;
+import exceptions.TicketNotFoundException;
+import models.ParkingSpot;
+import models.Receipt;
+import models.Ticket;
+import models.Vehicle;
 import repositories.SpotRepository;
 import repositories.TicketRepository;
 import strategies.PricingStrategy;
 import strategies.SpotAllocationStrategy;
+import strategies.SpotCompatibilityPolicy;
+
+import java.time.Duration;
 import java.time.Instant;
-import java.util.Objects;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Orchestrates entry/exit. Holds no coarse lock: correctness comes from three atomic primitives -
- * (1) Set.add on the active-plate set (duplicate admission), (2) repository's per-type critical section
- * (double assignment), (3) Ticket.close() CAS (double exit / double release).
+ * Orchestrates entry/exit. Holds no locks itself; atomicity comes from:
+ *  - plate reservation (atomic set add)      -> one active ticket per vehicle
+ *  - per-type pool lock in SpotRepository    -> one vehicle per spot
+ *  - Ticket.close() CAS                      -> one exit per ticket
  */
 public class ParkingLotService {
-    private final SpotRepository spots;
-    private final TicketRepository tickets;
-    private final SpotAllocationStrategy allocation;
-    private final PricingStrategy pricing;
-    private final Set<String> activePlates = ConcurrentHashMap.newKeySet();
-    private final AtomicLong ticketSeq = new AtomicLong();
+    private final SpotRepository spotRepository;
+    private final TicketRepository ticketRepository;
+    private final SpotAllocationStrategy allocationStrategy;
+    private final SpotCompatibilityPolicy compatibilityPolicy;
+    private final PricingStrategy pricingStrategy;
+    private final AtomicLong ticketSequence = new AtomicLong();
 
-    public ParkingLotService(SpotRepository spots, TicketRepository tickets, SpotAllocationStrategy allocation,
-                             PricingStrategy pricing) {
-        this.spots = Objects.requireNonNull(spots);
-        this.tickets = Objects.requireNonNull(tickets);
-        this.allocation = Objects.requireNonNull(allocation);
-        this.pricing = Objects.requireNonNull(pricing);
+    public ParkingLotService(SpotRepository spotRepository, TicketRepository ticketRepository,
+                             SpotAllocationStrategy allocationStrategy,
+                             SpotCompatibilityPolicy compatibilityPolicy,
+                             PricingStrategy pricingStrategy) {
+        this.spotRepository = spotRepository;
+        this.ticketRepository = ticketRepository;
+        this.allocationStrategy = allocationStrategy;
+        this.compatibilityPolicy = compatibilityPolicy;
+        this.pricingStrategy = pricingStrategy;
     }
 
-    public Ticket enter(String licensePlate, VehicleType type) { return enter(licensePlate, type, Instant.now()); }
+    public Ticket park(String licensePlate, VehicleType type) {
+        return park(licensePlate, type, Instant.now());
+    }
 
-    public Ticket enter(String licensePlate, VehicleType type, Instant entryTime) {
-        Vehicle vehicle = new Vehicle(licensePlate, type);   // validates + normalises
-        Objects.requireNonNull(entryTime, "entry time");
-
-        // Atomic claim: of N concurrent entries with the same plate exactly one proceeds.
-        if (!activePlates.add(vehicle.licensePlate()))
+    public Ticket park(String licensePlate, VehicleType type, Instant entryTime) {
+        Vehicle vehicle = new Vehicle(licensePlate, type);
+        if (!ticketRepository.reserveVehicle(vehicle.licensePlate())) {
             throw new DuplicateVehicleException("Vehicle already parked: " + vehicle.licensePlate());
-
+        }
+        boolean success = false;
         ParkingSpot spot = null;
         try {
-            spot = spots.acquire(type.requiredSpotType(), allocation)
-                    .orElseThrow(() -> new NoSpotAvailableException("No " + type.requiredSpotType() + " spot available"));
-            Ticket ticket = new Ticket("T-" + ticketSeq.incrementAndGet(), vehicle, spot, entryTime);
-            tickets.save(ticket);
+            spot = allocateSpot(type);
+            Ticket ticket = new Ticket(ticketSequence.incrementAndGet(), vehicle, spot, entryTime);
+            ticketRepository.save(ticket);
+            success = true;
             return ticket;
-        } catch (RuntimeException e) {               // roll back so a failed entry leaves no trace
-            if (spot != null) spots.release(spot);
-            activePlates.remove(vehicle.licensePlate());
-            throw e;
+        } finally {
+            if (!success) { // roll back so a failed entry leaks neither the plate nor the spot
+                if (spot != null) {
+                    spotRepository.release(spot);
+                }
+                ticketRepository.releaseVehicle(vehicle.licensePlate());
+            }
         }
     }
 
-    public Receipt exit(String ticketId) { return exit(ticketId, Instant.now()); }
-
-    public Receipt exit(String ticketId, Instant exitTime) {
-        Objects.requireNonNull(exitTime, "exit time");
-        Ticket ticket = tickets.findById(ticketId)
-                .orElseThrow(() -> new TicketNotFoundException("Unknown ticket: " + ticketId));
-        if (!ticket.isActive()) throw new TicketAlreadyClosedException("Ticket already closed: " + ticketId);
-        if (exitTime.isBefore(ticket.entryTime()))
-            throw new InvalidExitTimeException("Exit " + exitTime + " is before entry " + ticket.entryTime());
-
-        // Everything that can fail runs BEFORE the state transition, so a rejected exit changes nothing.
-        FeeQuote quote = pricing.quote(ticket.vehicle().type(), ticket.entryTime(), exitTime);
-
-        if (!ticket.close())                          // CAS: single winner among concurrent duplicate exits
+    public Receipt exit(long ticketId, Instant exitTime) {
+        Ticket ticket = ticketRepository.findById(ticketId)
+                .orElseThrow(() -> new TicketNotFoundException("Unknown ticket " + ticketId));
+        if (!ticket.isActive()) {
             throw new TicketAlreadyClosedException("Ticket already closed: " + ticketId);
-        spots.release(ticket.spot());
-        activePlates.remove(ticket.vehicle().licensePlate());
+        }
+        if (exitTime.isBefore(ticket.entryTime())) {
+            throw new InvalidExitTimeException("Exit " + exitTime + " is before entry " + ticket.entryTime());
+        }
+        if (!ticket.close()) { // lost the race against a concurrent exit
+            throw new TicketAlreadyClosedException("Ticket already closed: " + ticketId);
+        }
+        spotRepository.release(ticket.spot());
+        ticketRepository.releaseVehicle(ticket.vehicle().licensePlate());
 
-        return new Receipt(ticket.id(), ticket.vehicle(), ticket.spot(), ticket.entryTime(), exitTime,
-                quote.billedDuration(), quote.amountPaise());
+        Duration duration = Duration.between(ticket.entryTime(), exitTime);
+        long fee = pricingStrategy.calculateFee(ticket.vehicle().type(), duration);
+        return new Receipt(ticket.id(), ticket.vehicle(), ticket.spot(),
+                ticket.entryTime(), exitTime, duration, fee);
     }
 
-    public int availableSpots(SpotType type) { return spots.availableCount(type); }
+    public int availableSpots(int floor, SpotType type) {
+        return spotRepository.availableCount(floor, type);
+    }
 
-    public int availableSpotsFor(VehicleType type) { return spots.availableCount(type.requiredSpotType()); }
+    public void markOutOfService(int floor, int number) {
+        spotRepository.markOutOfService(requireSpot(floor, number));
+    }
+
+    public void restoreService(int floor, int number) {
+        spotRepository.restoreService(requireSpot(floor, number));
+    }
+
+    private ParkingSpot requireSpot(int floor, int number) {
+        return spotRepository.find(floor, number)
+                .orElseThrow(() -> new exceptions.SpotNotFoundException("No spot " + floor + "/" + number));
+    }
+
+    private ParkingSpot allocateSpot(VehicleType type) {
+        for (SpotType spotType : compatibilityPolicy.compatibleSpotTypes(type)) {
+            Optional<ParkingSpot> spot = spotRepository.allocate(spotType, allocationStrategy);
+            if (spot.isPresent()) {
+                return spot.orElseThrow();
+            }
+        }
+        throw new NoSpotAvailableException("No compatible spot available for " + type);
+    }
 }

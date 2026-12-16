@@ -1,12 +1,13 @@
 package strategies;
 
 import models.ParkingSpot;
-import java.util.NavigableSet;
-import java.util.Optional;
 
-/** Lowest floor, then lowest spot number. O(1) because the free set is kept sorted. */
+import java.util.Optional;
+import java.util.SortedSet;
+
 public class NearestFirstAllocationStrategy implements SpotAllocationStrategy {
-    @Override public Optional<ParkingSpot> select(NavigableSet<ParkingSpot> freeSpots) {
-        return freeSpots.isEmpty() ? Optional.empty() : Optional.of(freeSpots.first());
+    @Override
+    public Optional<ParkingSpot> choose(SortedSet<ParkingSpot> available) {
+        return available.isEmpty() ? Optional.empty() : Optional.of(available.first());
     }
 }

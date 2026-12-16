@@ -1,13 +1,33 @@
 package repositories;
 
 import models.Ticket;
+
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** Closed tickets are retained so "already closed" can be told apart from "unknown". Evict/archive in production. */
 public class InMemoryTicketRepository implements TicketRepository {
-    private final ConcurrentHashMap<String, Ticket> tickets = new ConcurrentHashMap<>();
+    private final Map<Long, Ticket> tickets = new ConcurrentHashMap<>();
+    private final Set<String> parkedPlates = ConcurrentHashMap.newKeySet();
 
-    @Override public void save(Ticket ticket) { tickets.put(ticket.id(), ticket); }
-    @Override public Optional<Ticket> findById(String id) { return Optional.ofNullable(id).map(tickets::get); }
+    @Override
+    public boolean reserveVehicle(String licensePlate) {
+        return parkedPlates.add(licensePlate);
+    }
+
+    @Override
+    public void releaseVehicle(String licensePlate) {
+        parkedPlates.remove(licensePlate);
+    }
+
+    @Override
+    public void save(Ticket ticket) {
+        tickets.put(ticket.id(), ticket);
+    }
+
+    @Override
+    public Optional<Ticket> findById(long ticketId) {
+        return Optional.ofNullable(tickets.get(ticketId));
+    }
 }
