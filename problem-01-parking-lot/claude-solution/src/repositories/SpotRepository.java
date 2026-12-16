@@ -3,16 +3,21 @@ package repositories;
 import enums.SpotType;
 import models.ParkingSpot;
 import strategies.SpotAllocationStrategy;
+
 import java.util.Optional;
 
 public interface SpotRepository {
-    /** Atomically selects (via strategy) and marks a free spot of the type as occupied. */
-    Optional<ParkingSpot> acquire(SpotType type, SpotAllocationStrategy strategy);
+    /** Atomically picks (via strategy) and occupies a free spot of the given type. */
+    Optional<ParkingSpot> allocate(SpotType type, SpotAllocationStrategy strategy);
 
-    /** Returns a spot to the pool. Throws IllegalStateException on double release. */
+    /** Idempotent: releasing a spot that is not occupied is a no-op. */
     void release(ParkingSpot spot);
 
-    int availableCount(SpotType type);
+    int availableCount(int floor, SpotType type);
 
-    int totalCount(SpotType type);
+    void markOutOfService(ParkingSpot spot);
+
+    void restoreService(ParkingSpot spot);
+
+    Optional<ParkingSpot> find(int floor, int number);
 }

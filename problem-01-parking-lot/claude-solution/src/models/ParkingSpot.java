@@ -1,19 +1,16 @@
-package models;
+ [package models;
 
 import enums.SpotType;
+
 import java.util.Comparator;
-import java.util.Objects;
 
-/** Immutable identity of a physical spot. Occupancy is NOT stored here; the repository owns it. */
+/** Immutable spot identity. Natural order = lowest floor first, then lowest spot number. */
 public record ParkingSpot(int floor, int number, SpotType type) implements Comparable<ParkingSpot> {
-    private static final Comparator<ParkingSpot> NEAREST_FIRST =
-            Comparator.comparingInt(ParkingSpot::floor).thenComparing(ParkingSpot::number).reversed();
+    private static final Comparator<ParkingSpot> ORDER =
+            Comparator.comparingInt(ParkingSpot::floor).thenComparingInt(ParkingSpot::number);
 
-    public ParkingSpot {
-        Objects.requireNonNull(type, "spot type");
-        if (floor < 1 || number < 1) throw new IllegalArgumentException("floor and number must be >= 1");
+    @Override
+    public int compareTo(ParkingSpot other) {
+        return ORDER.compare(this, other);
     }
-
-    /** Natural order = nearest first (lowest floor, then lowest number). */
-    @Override public int compareTo(ParkingSpot o) { return NEAREST_FIRST.compare(this, o); }
 }
