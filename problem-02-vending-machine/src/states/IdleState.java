@@ -1,23 +1,38 @@
 package states;
 
-import exceptions.IllegalStateException;
-import exceptions.ProductNotFoundExcepiton;
-import exceptions.ProductRequiredStockNotAvailable;
-import models.Product;
+import exceptions.InvalidArgumentException;
+import exceptions.ProductNotAvailableException;
+import exceptions.RequiredProductStockNotAvailable;
 import models.SelectedProduct;
-import repositories.InventoryRepository;
+import models.SlotView;
 
-public class IdleState implements IVendingMachineState{
+import java.util.concurrent.locks.ReentrantLock;
+
+public class IdleState implements IState{
+
+    static final IdleState INSTANCE = new IdleState();
+
+    private IdleState(){}
 
     @Override
-    public void selectProduct(VendingMachineContext ctx, int productId, int quantity) {
-        if(quantity<=0) throw new IllegalStateException("QUANTITY CANT BE NEGATIVE");
-        InventoryRepository inventory = ctx.inventoryRepository();
-        Product product=inventory.findById(productId)
-                .orElseThrow(()->new ProductNotFoundExcepiton("PRODUCT ID %s DOESNT EXIST".formatted(productId)));
-        int qty=inventory.getQuantitiy(productId).orElse(0);
-        if(qty<quantity) throw new ProductRequiredStockNotAvailable("PRODUCT ID %s DOESNT EXIST".formatted(productId));
-        ctx.setSelectedProduct(new SelectedProduct(product, quantity));
-        ctx.setState(new InsertMoneyState());
+    public void selectProduct(VendingMachineContext ctx, long productId, int quantity) {
+        ReentrantLock ctxLock = ctx.lock();
+        ctxLock.lock();
+        try{
+            if(quantity<=0){
+                throw new InvalidArgumentException("QUANTITY CANT BE NON-POSITIVE");
+            }
+            SlotView slot = ctx.inventory().findByID(productId).orElseThrow(
+                    ()->new ProductNotAvailableException("PRODUCT ID %s NOT AVAILABLE".formatted(productId))
+            );
+            if(slot.quantity()<quantity){
+                throw new RequiredProductStockNotAvailable("RequiredProductStockNotAvailable");
+            }
+            ctx.setSelectedProduct(new SelectedProduct(slot.product(), quantity));
+            ctx.setCurrentState(InsertMoneyState.INSTANCE);
+        }
+        finally {
+            ctxLock.unlock();
+        }
     }
 }

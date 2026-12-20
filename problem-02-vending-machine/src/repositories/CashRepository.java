@@ -1,11 +1,14 @@
 package repositories;
 
-import enums.Denominations;
+import enums.Denomination;
 
 import java.util.EnumMap;
 import java.util.Map;
 
 public class CashRepository {
-    private Map<Denominations, Integer> cashBox = new EnumMap<>(Denominations.class);
+    private Map<Denomination, Integer>cash = new EnumMap<>(Denomination.class);
 
+    public CashRepository(Map<Denomination, Integer> cash) {
+        this.cash = cash;
+    }
 }
