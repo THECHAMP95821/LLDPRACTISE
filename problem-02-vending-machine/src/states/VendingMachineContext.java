@@ -23,6 +23,8 @@ public class VendingMachineContext {
         this.inventory = inventory;
     }
 
+    //ADD STATE OPERATIONS
+
     public void setSelectedProduct(SelectedProduct selectedProduct) {
         this.selectedProduct = selectedProduct;
     }
@@ -45,6 +47,26 @@ public class VendingMachineContext {
 
     public void addUserMoney(Map<Denomination,Integer> money){
         money.forEach((denom,count)-> userMoney.merge(denom, count, Integer::sum));
+    }
+
+    public long totalUserCash(){
+        long val=0;
+        for(Map.Entry<Denomination,Integer>entry: userMoney.entrySet()){
+            val+= (long) entry.getKey().getVal() * entry.getValue();
+        }
+        return val;
+    }
+
+    public long totalSelectedProductValue(){
+        return (long) selectedProduct.getProduct().price() * selectedProduct.getQuantity();
+    }
+
+    public void refundUserMoney(){
+        userMoney.clear();
+    }
+
+    public void refundUserMoney(Map<Denomination,Integer> money){
+
     }
 
 }

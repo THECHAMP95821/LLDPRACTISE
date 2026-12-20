@@ -16,4 +16,12 @@ public class SelectedProduct {
         this.product = product;
         this.quantity = quantity;
     }
+
+    public Product getProduct() {
+        return product;
+    }
+
+    public Integer getQuantity() {
+        return quantity;
+    }
 }

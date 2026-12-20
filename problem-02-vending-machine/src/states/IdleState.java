@@ -16,23 +16,16 @@ public class IdleState implements IState{
 
     @Override
     public void selectProduct(VendingMachineContext ctx, long productId, int quantity) {
-        ReentrantLock ctxLock = ctx.lock();
-        ctxLock.lock();
-        try{
-            if(quantity<=0){
-                throw new InvalidArgumentException("QUANTITY CANT BE NON-POSITIVE");
-            }
-            SlotView slot = ctx.inventory().findByID(productId).orElseThrow(
-                    ()->new ProductNotAvailableException("PRODUCT ID %s NOT AVAILABLE".formatted(productId))
-            );
-            if(slot.quantity()<quantity){
-                throw new RequiredProductStockNotAvailable("RequiredProductStockNotAvailable");
-            }
-            ctx.setSelectedProduct(new SelectedProduct(slot.product(), quantity));
-            ctx.setCurrentState(InsertMoneyState.INSTANCE);
+        if(quantity<=0){
+            throw new InvalidArgumentException("QUANTITY CANT BE NON-POSITIVE");
         }
-        finally {
-            ctxLock.unlock();
+        SlotView slot = ctx.inventory().findByID(productId).orElseThrow(
+                ()->new ProductNotAvailableException("PRODUCT ID %s NOT AVAILABLE".formatted(productId))
+        );
+        if(slot.quantity()<quantity){
+            throw new RequiredProductStockNotAvailable("RequiredProductStockNotAvailable");
         }
+        ctx.setSelectedProduct(new SelectedProduct(slot.product(), quantity));
+        ctx.setCurrentState(InsertMoneyState.INSTANCE);
     }
 }

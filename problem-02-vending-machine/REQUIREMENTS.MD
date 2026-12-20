@@ -44,14 +44,3 @@ Design and implement an in-memory **Vending Machine** capable of selling product
 - **Monetary Precision:** Represent all prices, balances, and denominations using exact integer units (no floating-point arithmetic).
 
 ---
-
-## Scenarios to Verify in `Main.java`
-1. **Happy Path:** Select product with quantity > 1, insert multiple denominations totaling more than the price, dispense items, verify exact change denominations returned, verify inventory and cash box updated accurately, and verify machine returns to idle.
-2. **Exact Payment (Zero Change):** Pay exact total and verify empty change breakdown.
-3. **Cancellation & Refund:** Select a product, insert several coins/notes, cancel, verify exact inserted denominations are refunded, stock is unchanged, and machine returns to idle.
-4. **Negative Edge Cases:**
-   - Selecting an invalid code, zero/negative quantity, or quantity exceeding stock.
-   - Inserting money in idle state or selecting a second product while already in payment state.
-   - Insufficient balance on confirm (machine stays in payment state, allowing user to add more money and succeed).
-   - Unable to make exact change (verify full refund, stock untouched, machine returns to idle).
-   - Admin attempting to restock or collect cash during an active customer transaction.

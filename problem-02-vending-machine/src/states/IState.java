@@ -11,11 +11,15 @@ public interface IState {
         throw new IllegalStateException("INVALID STATE");
     }
 
-    default void insertMoney(Map<Denomination,Integer> money){
+    default void insertMoney(VendingMachineContext ctx,Map<Denomination,Integer> money){
         throw new IllegalStateException("INVALID STATE");
     }
 
-    default void cancel(){
+    default void cancel(VendingMachineContext ctx){
+        throw new IllegalStateException("INVALID STATE");
+    }
+
+    default void dispense(VendingMachineContext ctx){
         throw new IllegalStateException("INVALID STATE");
     }
 

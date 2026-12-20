@@ -10,12 +10,17 @@ public class InsertMoneyState implements IState{
     private InsertMoneyState() {}
 
     @Override
-    public void cancel() {
-        IState.super.cancel();
+    public void cancel(VendingMachineContext ctx) {
+        ctx.setSelectedProduct(null);
+        ctx.refundUserMoney();
+        ctx.setCurrentState(IdleState.INSTANCE);
     }
 
     @Override
-    public void insertMoney(Map<Denomination, Integer> money) {
-
+    public void insertMoney(VendingMachineContext ctx, Map<Denomination, Integer> money) {
+        ctx.addUserMoney(money);
+        if(ctx.totalUserCash()>=ctx.totalSelectedProductValue()){
+            ctx.setCurrentState(DispenseState.INSTANCE);
+        }
     }
 }

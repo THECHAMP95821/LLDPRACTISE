@@ -8,19 +8,14 @@ import java.util.Map;
 import java.util.Optional;
 
 public class Inventory {
-    private Map<Long, Product>productMapping = new HashMap<>();
-    private Map<Long,Integer>quantityMapping = new HashMap<>();
-
-    public Inventory(Map<Long, Product> productMapping, Map<Long, Integer> quantityMapping) {
-        this.productMapping = productMapping;
-        this.quantityMapping = quantityMapping;
+    public Inventory(Map<Long, SlotView> inventory) {
+        this.inventory = inventory;
     }
 
+    private Map<Long, SlotView>inventory = new HashMap<>();
+
     public Optional<SlotView> findByID(long productID){
-        if(!productMapping.containsKey(productID)) return Optional.empty();
-        Product product = productMapping.get(productID);
-        int quantity = quantityMapping.get(productID);
-        return Optional.of(new SlotView(product,quantity));
+        return Optional.ofNullable(inventory.get(productID));
     }
 
 }
